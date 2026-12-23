@@ -55,6 +55,11 @@ pub fn claude_extend(mut xs: Vec<Value>, api: &Value) -> Vec<Value> {
     xs
 }
 fn gs<'a>(o: &'a Value, k: &str) -> &'a str { o.get(k).and_then(Value::as_str).unwrap_or("") }
+/// A Claude row's name, with its version where the CLI gives the family alone (Claude Code 2.1.357 says "Opus" for claude-opus-5-6): "Opus 5.6". "" with no name.
+pub fn claude_name(o: &Value) -> String {
+    let d = gs(o, "displayName"); let full = crate::present::keys::model_short(gs(o, "resolvedModel"));
+    if !d.is_empty() && full.strip_prefix(d).is_some_and(|v| v.starts_with(' ')) { full } else { d.to_string() }
+}
 /// At most this many of a gateway's models are offered (OpenRouter lists hundreds; the catalog travels in every accounts snapshot).
 pub const GATEWAY_MAX_MODELS: usize = 200;
 /// A gateway account's catalog (`{id, label, efforts}` rows, accounts_io.rs `GATEWAY`): the gateway's own models list (`api`, `GET <base>/v1/models`: OpenRouter's
@@ -74,7 +79,7 @@ pub fn gateway_catalog(cli: &[Value], api: &Value) -> Vec<Value> {
     }).take(GATEWAY_MAX_MODELS).collect();
     if !listed.is_empty() { return listed }
     cli.iter().filter(|o| !gs(o, "value").is_empty() && gs(o, "value") != "default").take(GATEWAY_MAX_MODELS).map(|o| {
-        let (v, d) = (tidy(gs(o, "value")), tidy(gs(o, "displayName")));
+        let (v, d) = (tidy(gs(o, "value")), tidy(&claude_name(o)));
         json!({"id":v,"label":if d.is_empty() || d == v { v.clone() } else { format!("{d} \u{b7} {v}") },"efforts":efforts(gs(o, "value"))})
     }).collect()
 }
@@ -90,8 +95,8 @@ pub fn claude_about(cli: &str, xs: &[Value]) -> Value {
     for o in xs {
         let v = gs(o, "value"); if v.is_empty() { continue }
         let tail = if v == gs(o, "resolvedModel") { gs(o, "description") } else { gs(o, "resolvedModel") };
-        let name = { let d = gs(o, "displayName"); if d.is_empty() { v } else { d } };
-        labels.insert(v.into(), json!(if tail.is_empty() { name.to_string() } else { format!("{name} · {tail}") }));
+        let name = { let d = claude_name(o); if d.is_empty() { v.to_string() } else { d } };
+        labels.insert(v.into(), json!(if tail.is_empty() { name } else { format!("{name} · {tail}") }));
         efforts.insert(v.into(), o.get("supportedEffortLevels").cloned().filter(Value::is_array).unwrap_or(json!([])));
     }
     json!({"cli": cli, "labels": labels, "efforts": efforts})
@@ -406,6 +411,15 @@ pub fn start(hub: Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_claude_row_named_by_its_family_alone_says_its_version() {
+        let row = |v: &str, r: &str, d: &str| json!({"value": v, "resolvedModel": r, "displayName": d, "description": "From gateway"});
+        let xs = [row("default", "claude-opus-5-6", "Default (recommended)"), row("opus", "claude-opus-5-6", "Opus"), row("haiku", "claude-haiku-4-5-20251001", "Haiku"),
+            row("sonnet", "claude-sonnet-5", "Sonnet 5"), row("claude-opus-5-5", "claude-opus-5-5", "Claude Opus 5.5"), json!({"value": "fable", "displayName": "Fable"})];
+        let labels = claude_about("2.1.357", &xs)["labels"].clone();
+        assert_eq!(labels, json!({"default": "Default (recommended) \u{b7} claude-opus-5-6", "opus": "Opus 5.6 \u{b7} claude-opus-5-6", "haiku": "Haiku 4.5 \u{b7} claude-haiku-4-5-20251001",
+            "sonnet": "Sonnet 5 \u{b7} claude-sonnet-5", "claude-opus-5-5": "Claude Opus 5.5 \u{b7} From gateway", "fable": "Fable"}));
+        assert_eq!(gateway_catalog(&xs[1..2], &Value::Null)[0]["label"], "Opus 5.6 \u{b7} opus");
+    }
     #[cfg(unix)] #[tokio::test] async fn ask_waits_for_graceful_exit_before_killing() {
         use crate::plat::fs::PermissionsExt as _;
         let dir = crate::plat::tmp::dir("probe-grace");
