@@ -436,8 +436,13 @@ struct Rpc { stdin: ChildStdin, next: u64, pending: Arc<Mutex<HashMap<u64, onesh
 impl Rpc {
     async fn open(prog: &Path, env: &[(String, String)], named: bool) -> Result<Rpc, ()> {
         let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, prog);
-        c.args(["-c", "cli_auth_credentials_store=\"file\"", "-c", "features.daemon_auto_start=false", "-c", "analytics.enabled=false", "app-server", "--listen", "stdio://"]);
+        c.args(["-c", "cli_auth_credentials_store=\"file\""]);
         apply_env(&mut c, env, named);
+        Self::start(c).await
+    }
+    /// The app-server of the Codex command `c`, which has its environment and any settings of its own.
+    async fn start(mut c: tokio::process::Command) -> Result<Rpc, ()> {
+        c.args(["-c", "features.daemon_auto_start=false", "-c", "analytics.enabled=false", "app-server", "--listen", "stdio://"]);
         c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = spawn(c).await.map_err(|_| ())?;
         let (stdin, stdout) = (child.stdin.take().ok_or(())?, child.stdout.take().ok_or(())?);
@@ -469,6 +474,18 @@ impl Rpc {
     }
     /// Killed, and its exit waited for a moment only: a missed exit (#1108) must not hold the op that closes it.
     async fn close(self) { crate::proc::kill_wait(self.child, Duration::from_secs(3)).await }
+}
+/// Codex's `account/read` for the person's own login, their settings as they are (credential store, provider): `account`, null when there is none, and
+/// `requiresOpenaiAuth`, whether their provider needs one. None when it does not answer within `limit`.
+pub async fn codex_account(prog: &Path, path: Option<&std::ffi::OsStr>, limit: Duration) -> Option<Value> {
+    let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, prog);
+    if let Some(p) = path { c.env("PATH", p); }
+    tokio::time::timeout(limit, async {
+        let mut rpc = Rpc::start(c).await.ok()?;
+        let r = async { rpc.initialize().await?; rpc.request("account/read", json!({"refreshToken":false}), 12).await }.await;
+        rpc.close().await;
+        r.ok()
+    }).await.ok()?
 }
 /// What a gateway account's child gets on top of its store, by provider:
 /// - Claude: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, empty `ANTHROPIC_API_KEY`, and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`.

@@ -5,7 +5,7 @@
 //! Antigravity) or its sign-in store (`store_file`: Grok, Muse, OpenCode, Pi).
 //! `onboard.view` and `onboard.act` are the phones' way in (data/1 has no presenter): phones have no setup, so the view is always empty and act
 //! only carries out the 0.14 import card's buttons.
-//! A check only reads: `--version`, `auth status`, `login status`. Nothing here signs in or installs.
+//! A check only reads: `--version`, `auth status`, `login status`, `account/read`. Nothing here signs in or installs.
 use crate::{api::{Caller, Fut, RpcHandler}, hub::{now_ms, Hub}, proc::{self, Kind}};
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -66,9 +66,20 @@ pub fn claude_signed(code: i32, out: &str) -> (&'static str, String) {
     if v["loggedIn"] == true { return ("yes", v["email"].as_str().unwrap_or("").chars().take(80).collect()) }
     if v["loggedIn"] == false || code != 0 { ("no", String::new()) } else { ("unknown", String::new()) }
 }
-pub fn codex_signed(code: i32, out: &str, err: &str) -> &'static str {
+fn codex_signed(code: i32, out: &str, err: &str) -> &'static str {
     let t = format!("{out}{err}").to_lowercase();
     if t.contains("not logged in") { "no" } else if code == 0 && t.contains("logged in") { "yes" } else if code != 0 { "no" } else { "unknown" }
+}
+/// Codex's `account/read`: an account (a ChatGPT login, an API key), or a provider of the person's own that needs none, is ready.
+fn codex_account_signed(a: &Value) -> &'static str {
+    if a["account"].is_object() || a["requiresOpenaiAuth"] == false { "yes" } else { "no" }
+}
+/// Whether Codex is ready for a turn. `codex login status` answers for a ChatGPT login; its words do not say so for an API key ("API key configured")
+/// or for a provider that needs no OpenAI login ("Not logged in"), so anything but a yes is asked of its app-server. No answer there keeps the first.
+pub async fn probe_codex_signed(cmd: &Path, path: Option<&std::ffi::OsStr>, limit: Duration) -> &'static str {
+    let said = run_with_path(Kind::Agent, cmd, &["login", "status"], path, limit).await.map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2));
+    if said == "yes" { return said }
+    super::accounts_io::codex_account(cmd, path, limit).await.map_or(said, |a| codex_account_signed(&a))
 }
 pub fn agy_signed(code: i32, out: &str, err: &str) -> &'static str {
     if crate::agents::providers::agy_cli::says_signed_out(out, err) { "no" }
@@ -198,7 +209,7 @@ async fn agents(cli: &crate::agents::proc::Cli) -> Value {
         let s_fut = async {
             match a.id {
                 "claude" => run_with_path(Kind::Agent, p, &["auth", "status"], cp, TIMEOUT).await.map_or(("unknown", String::new()), |r| claude_signed(r.0, &r.1)),
-                "codex" => (run_with_path(Kind::Agent, p, &["login", "status"], cp, TIMEOUT).await.map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2)), String::new()),
+                "codex" => (probe_codex_signed(p, cp, TIMEOUT).await, String::new()),
                 "agy" => (probe_agy_signed(p, cp, TIMEOUT).await, String::new()),
                 id => (store_says(cli, id), String::new()),
             }
@@ -408,7 +419,7 @@ impl OnboardRpc {
         let cp = cli.child_path();
         let signed = match cli.resolve(provider) {
             Ok(p) if provider == "claude" => run_with_path(Kind::Agent, &p, &["auth", "status"], cp.as_deref(), TIMEOUT).await.map_or("unknown", |r| claude_signed(r.0, &r.1).0) == "yes",
-            Ok(p) => run_with_path(Kind::Agent, &p, &["login", "status"], cp.as_deref(), TIMEOUT).await.map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2)) == "yes",
+            Ok(p) => probe_codex_signed(&p, cp.as_deref(), TIMEOUT).await == "yes",
             Err(_) => return json!({"error": "Install it first."}),
         };
         if signed {
@@ -554,6 +565,23 @@ impl RpcHandler for OnboardRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn codex_is_ready_with_an_api_key_or_a_provider_that_needs_no_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::plat::tmp::dir("onboard-codex-signed"); let codex = d.join("codex");
+        let key = "echo 'API key configured - sk-test***0000' >&2"; let out = "echo 'Not logged in' >&2; exit 1";
+        for (status, account, want) in [
+            (key, r#"{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}"#, "yes"),
+            (out, r#"{"account":null,"requiresOpenaiAuth":false}"#, "yes"),
+            (out, r#"{"account":null,"requiresOpenaiAuth":true}"#, "no"),
+            (key, "", "unknown"), (out, "", "no"),
+        ] {
+            let serve = if account.is_empty() { "exit 1".to_string() } else { format!("read -r l; echo '{{\"id\":1,\"result\":{{}}}}'; read -r l; read -r l; echo '{{\"id\":2,\"result\":{account}}}'; read -r l") };
+            std::fs::write(&codex, format!("#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then {status}; exit 0; fi\n{serve}\n")).unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_codex_signed(&codex, None, TIMEOUT).await, want, "{status} {account}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
     /// A CLI with no status command is signed in when its own store holds a sign-in; an empty or broken store, or none, says nothing.
     #[test] fn a_sign_in_store_says_yes_only_when_it_holds_a_sign_in() {
         // the four shapes on disk (Dec 2026): keyed by issuer (grok), nested under providers (muse), keyed by provider (opencode, pi)
