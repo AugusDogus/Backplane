@@ -248,7 +248,11 @@ get "$tmp/rel.json" https://api.github.com/repos/FreeCAD/FreeCAD/releases/latest
 # the API answers on one line: one field per line, then the tag, the asset's name and the digest that follows it
 tr ',{}' '\n\n\n' < "$tmp/rel.json" | tr -d ' \r' > "$tmp/fields"
 tag=$(sed -n 's/^"tag_name":"\([^"]*\)".*/\1/p' "$tmp/fields" | head -n 1)
-asset=$(sed -n 's/^"name":"\(FreeCAD_[^"]*-'"$sys"'-[^"]*\.'"$ext"'\)"$/\1/p' "$tmp/fields" | head -n 1)
+# FreeCAD_<tag>-<system>[<oldest macOS it runs on>]-<arch>[-<more>].<ext>: the newest build this macOS runs, any where the name gives no version
+mac=; case "$sys" in macOS-*) mac=$(sw_vers -productVersion | cut -d. -f1) ;; esac
+asset=$(sed -n 's/^"name":"\(FreeCAD_[^"]*\.'"$ext"'\)"$/\1/p' "$tmp/fields" | awk -v os="${sys%%-*}" -v arch="${sys#*-}" -v mac="$mac" '
+  match($0, "-" os "[0-9]*-" arch "[-.]") { v = substr($0, RSTART + length(os) + 1) + 0; if (v <= mac + 0 && (best == "" || v > top)) { best = $0; top = v } }
+  END { print best }')
 [ -n "$tag" ] && [ -n "$asset" ] || fail "The latest FreeCAD release has no download for $sys"
 case "$tag$asset" in *[!A-Za-z0-9._-]*) fail 'Unexpected FreeCAD release name' ;; esac
 want=$(awk -v n="\"name\":\"$asset\"" '$0==n { f=1 } f && index($0, "\"digest\":\"sha256:") == 1 { sub(/^"digest":"sha256:/, ""); sub(/".*/, ""); print; exit }' "$tmp/fields")
@@ -862,6 +866,34 @@ mod tests {
         assert!(!ok && out.trim_end().ends_with("Codex size mismatch"), "{out}");
         assert!(!dest.join("codex").exists(), "nothing placed");
         assert!(!dest.join("codex-code-mode-host").exists(), "first asset also withheld on size mismatch");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    /// The real FreeCAD script against a stand-in `curl`, release list and `sw_vers`: the asset it asked for (none is served, so it stops there).
+    #[cfg(unix)] fn freecad_asset(r: &Path, sys: &str, macos: &str, names: &[&str]) -> Option<String> {
+        let serve = r.join("serve"); std::fs::create_dir_all(&serve).unwrap();
+        let assets: Vec<Value> = names.iter().map(|n| json!({"name": n, "digest": format!("sha256:{}", "0".repeat(64))})).collect();
+        std::fs::write(serve.join("latest"), json!({"tag_name": "9.9", "assets": assets}).to_string()).unwrap();
+        let bin = serve_curl(r, &serve);
+        exe(&bin.join("sw_vers"), &format!("#!/bin/sh\necho {macos}\n"));
+        let o = std::process::Command::new("sh").arg("-c").arg(FREECAD_SH).arg("sh").arg(sys).arg(r.join("freecad"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        if err == format!("The latest FreeCAD release has no download for {sys}") { return None }
+        Some(err.strip_prefix("Could not download ").unwrap_or_else(|| panic!("{err}")).to_string())
+    }
+    #[cfg(unix)] #[test] fn the_freecad_script_finds_the_build_for_this_system_in_old_and_new_release_names() {
+        let r = tmp("freecad-names");
+        let old = ["FreeCAD_1.1.4-Linux-aarch64-py311.AppImage", "FreeCAD_1.1.4-Linux-x86_64-py311.AppImage", "FreeCAD_1.1.4-Linux-x86_64-py311.AppImage.zsync",
+            "FreeCAD_1.1.4-macOS-arm64-py311.dmg", "FreeCAD_1.1.4-macOS-x86_64-py311.dmg"];
+        let new = ["FreeCAD_26.3-Linux-aarch64.AppImage", "FreeCAD_26.3-Linux-x86_64.AppImage.zsync", "FreeCAD_26.3-Linux-x86_64.AppImage",
+            "FreeCAD_26.3-macOS10-x86_64.dmg", "FreeCAD_26.3-macOS11-arm64.dmg", "FreeCAD_26.3-macOS15-arm64.dmg", "FreeCAD_26.3-Windows-x86_64.7z"];
+        let pick = |sys: &str, macos: &str, names: &[&str]| freecad_asset(&r, sys, macos, names);
+        for (sys, macos, a, b) in [("Linux-x86_64", "", old[1], new[2]), ("Linux-aarch64", "", old[0], new[0]), ("macOS-x86_64", "13.6", old[4], new[3]),
+            ("macOS-arm64", "14.7.1", old[3], new[4]), ("macOS-arm64", "15.0", old[3], new[5]), ("macOS-arm64", "26.1", old[3], new[5])] {
+            assert_eq!(pick(sys, macos, &old).as_deref(), Some(a), "{sys} {macos}");
+            assert_eq!(pick(sys, macos, &new).as_deref(), Some(b), "{sys} {macos}");
+        }
+        assert_eq!(pick("macOS-arm64", "14.7.1", &new[5..]), None, "a build for a later macOS only is not one for this Mac");
         let _ = std::fs::remove_dir_all(&r);
     }
     #[test] fn the_codex_pins_are_whole_and_the_notice_names_the_vendor_script() {
